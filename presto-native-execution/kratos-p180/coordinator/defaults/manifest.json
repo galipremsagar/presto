@@ -1,0 +1,20 @@
+{
+  "role": "coordinator",
+  "profile": "qb18final",
+  "source_trees": {
+    "velox": "48213299f02e67bee5e420c98ddad0e082519ea3",
+    "cudf": "63ba596b1671874d5a1c189005c51e768a6ed87a",
+    "presto": "ff132efbbcc84b702c169522717d831b8b402a8f"
+  },
+  "base_digest": "sha256:44d3745f8736bcd98fe90a249bb82f4f7c8333c636737527779ef06492fb4f3d",
+  "template_sha256": {
+    "etc/node.properties.tmpl": "4373db3c70ccae19278a6305e3603fe1c84151bac4dd8d5ca14b1a2bc2fabe23",
+    "etc/config.properties": "265f3b5497e6a2f8957c39ade9a7dd9a4dd463c77a0a1d2a0c0866ab19234684",
+    "etc/jvm.config": "e3529ab7831b569ee6f5a33860952489c82ef7a84fc6c6796ff5807fd8890bf1",
+    "etc/catalog/hive.properties": "56f0ce3b909402be9f9b53d355db13663a0f56c2eb31e0ed464674c2200c61b9"
+  },
+  "env_defaults": {
+    "AWS_DEFAULT_REGION": "us-east-2",
+    "AWS_REGION": "us-east-2"
+  }
+}

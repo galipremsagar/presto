@@ -1,0 +1,306 @@
+diff --git a/presto/docker/config/smoke-test/config.properties b/presto/docker/config/smoke-test/config.properties
+index 845de87..3b441da 100644
+--- a/presto/docker/config/smoke-test/config.properties
++++ b/presto/docker/config/smoke-test/config.properties
+@@ -11,3 +11,5 @@ cudf.enabled=true
+ cudf.exchange=false
+ cudf.memory_resource=async
+ async-data-cache-enabled=false
++cudf.hive.use-buffered-input=false
++cudf.hive.preload-column-chunks=true
+diff --git a/presto/docker/config/template/etc_common/catalog/s3east.properties b/presto/docker/config/template/etc_common/catalog/s3east.properties
+new file mode 100644
+index 0000000..064169b
+--- /dev/null
++++ b/presto/docker/config/template/etc_common/catalog/s3east.properties
+@@ -0,0 +1,21 @@
++connector.name=hive-hadoop2
++hive.metastore=file
++hive.metastore.catalog.dir=file:/var/lib/presto/data/hive/metastore/s3east
++hive.allow-drop-table=true
++hive.s3.use-instance-credentials=true
++hive.s3.endpoint=s3.us-east-2.amazonaws.com
++hive.s3.ssl.enabled=true
++hive.parquet.use-column-names=true
++hive.pushdown-filter-enabled=true
++hive.parquet.pushdown-filter-enabled=true
++hive.file-splittable=false
++hive.max-split-size=256MB
++hive.max-partitions-per-scan=10000000
++hive.split-loader-concurrency=32
++hive.s3.max-error-retries=50
++hive.s3.max-client-retries=10
++hive.s3.max-backoff-time=10m
++hive.s3.max-retry-time=60m
++hive.file-status-cache-tables=*
++hive.file-status-cache-expire-time=24h
++hive.file-status-cache.max-retained-size=4GB
+diff --git a/presto/docker/config/template/etc_common/jvm.config b/presto/docker/config/template/etc_common/jvm.config
+index 7ea5d69..d8019fd 100644
+--- a/presto/docker/config/template/etc_common/jvm.config
++++ b/presto/docker/config/template/etc_common/jvm.config
+@@ -3,7 +3,7 @@
+ # Maximum Java heap size; templated to match container memory.
+ -Xmx{{ .HeapSizeGb }}G
+ # Initial Java heap size; equal to max to avoid heap resizing pauses.
+--Xms{{ .HeapSizeGb }}G
++-Xms8G
+ # Use the G1 garbage collector for predictable pause times.
+ -XX:+UseG1GC
+ # Tune G1 region size to balance GC throughput and fragmentation.
+diff --git a/presto/docker/config/template/etc_coordinator/config_native.properties b/presto/docker/config/template/etc_coordinator/config_native.properties
+index c4be6e8..3595bc0 100644
+--- a/presto/docker/config/template/etc_coordinator/config_native.properties
++++ b/presto/docker/config/template/etc_coordinator/config_native.properties
+@@ -26,9 +26,9 @@ node-scheduler.max-splits-per-node=2000
+ 
+ # Match GPU workers' larger exchange/result buffers for final result fetch and
+ # large distributed shuffles.
+-exchange.max-buffer-size=512MB
+-sink.max-buffer-size=512MB
+-exchange.max-response-size=64MB
++exchange.max-buffer-size=2GB
++sink.max-buffer-size=2GB
++exchange.max-response-size=128MB
+ 
+ # Use known constraints to simplify plan and filters.
+ optimizer.exploit-constraints=true
+@@ -59,7 +59,7 @@ query.execution-policy=phased
+ # Kill queries based on total reservation on blocked nodes to recover memory.
+ query.low-memory-killer.policy=total-reservation-on-blocked-nodes
+ # Upper limit on query wall time to keep tests bounded.
+-query.max-execution-time=100m
++query.max-execution-time=100d
+ # Keep metadata of up to 1000 queries for UI and debugging.
+ query.max-history=1000
+ # Memory quotas per node and cluster to protect stability.
+@@ -115,3 +115,5 @@ use-alternative-function-signatures=true
+ 
+ # Optimize for queries that can run entirely on a single worker.
+ single-node-execution-enabled=true
++query.max-run-time=100d
++exchange.http-client.max-content-length=2GB
+diff --git a/presto/docker/config/template/etc_worker/catalog/s3east.properties b/presto/docker/config/template/etc_worker/catalog/s3east.properties
+new file mode 100644
+index 0000000..65f2335
+--- /dev/null
++++ b/presto/docker/config/template/etc_worker/catalog/s3east.properties
+@@ -0,0 +1,24 @@
++connector.name=hive-hadoop2
++hive.metastore=file
++hive.metastore.catalog.dir=file:/var/lib/presto/data/hive/metastore/s3east
++hive.allow-drop-table=true
++hive.s3.use-instance-credentials=true
++hive.s3.endpoint=s3.us-east-2.amazonaws.com
++hive.s3.ssl.enabled=true
++hive.parquet.use-column-names=true
++hive.pushdown-filter-enabled=true
++hive.parquet.pushdown-filter-enabled=true
++hive.file-splittable=false
++hive.max-split-size=256MB
++hive.max-partitions-per-scan=10000000
++hive.split-loader-concurrency=32
++hive.s3.max-error-retries=50
++hive.s3.max-client-retries=10
++hive.s3.max-backoff-time=10m
++hive.s3.max-retry-time=60m
++parquet.reader.chunk-read-limit=0
++parquet.reader.pass-read-limit=0
++cudf.hive.use-buffered-input=false
++hive.file-status-cache-tables=*
++hive.file-status-cache-expire-time=24h
++hive.file-status-cache.max-retained-size=4GB
+diff --git a/presto/docker/config/template/etc_worker/config_native.properties b/presto/docker/config/template/etc_worker/config_native.properties
+index e6bc3b9..9488cc2 100644
+--- a/presto/docker/config/template/etc_worker/config_native.properties
++++ b/presto/docker/config/template/etc_worker/config_native.properties
+@@ -18,7 +18,7 @@ query.max-memory-per-node={{ .NativeQueryMemGb }}GB
+ memory-arbitrator-kind=SHARED
+ 
+ # Parallel driver cap per task; templated to fully utilize vCPUs on CPU nodes.
+-task.max-drivers-per-task={{ .VCPUPerWorker }}
++task.max-drivers-per-task=6
+ 
+ # Collect runtime metrics from the native engine for debugging and tuning.
+ runtime-metrics-collection-enabled=true
+@@ -40,3 +40,8 @@ sink.max-buffer-size=512MB
+ exchange.max-response-size=64MB
+ 
+ async-data-cache-enabled=false
++driver.stuck-operator-threshold-ms=8640000000
++driver.cancel-tasks-with-stuck-operators-threshold-ms=8640000000
++driver.num-stuck-operators-to-detach-worker=1000000
++cudf.partitioned_output_batch_rows=10000000
++cudf.batch_size_min_threshold=40000000
+diff --git a/presto/docker/config/template/overrides/gpu/etc_worker/config_native.properties b/presto/docker/config/template/overrides/gpu/etc_worker/config_native.properties
+index 32936c4..814f204 100644
+--- a/presto/docker/config/template/overrides/gpu/etc_worker/config_native.properties
++++ b/presto/docker/config/template/overrides/gpu/etc_worker/config_native.properties
+@@ -5,7 +5,7 @@ cudf.exchange=false
+ # Each generated worker receives a unique exchange port.
+ cudf.exchange.server.port=0000
+ cudf.memory_resource=async
+-cudf.streaming_groupby_api_enabled=true
++cudf.streaming_groupby_enabled=true
+ 
+ # Compress sufficiently large GPU exchange payloads using the adaptive column
+ # codec and overlap compression with exchange progress.
+@@ -27,3 +27,6 @@ cudf.batch_size_min_threshold=40000000
+ 
+ # Use trusted unique-key metadata only when enabled explicitly.
+ #cudf.distinct_hash_join_enabled=false
++cudf.streaming_groupby_capacity_multiplier=4.0
++cudf.hive.use-buffered-input=false
++cudf.hive.preload-column-chunks=true
+diff --git a/presto/docker/config/template/overrides/ucx-efa/etc_worker/config_native.properties b/presto/docker/config/template/overrides/ucx-efa/etc_worker/config_native.properties
+index 0a7b3d1..92c39fc 100644
+--- a/presto/docker/config/template/overrides/ucx-efa/etc_worker/config_native.properties
++++ b/presto/docker/config/template/overrides/ucx-efa/etc_worker/config_native.properties
+@@ -1,4 +1,4 @@
+ # EFA/SRD requires active UCXX progress polling and transports that do not
+ # provide peer-failure handling.
+ ucxx.error_handling=false
+-ucxx.blocking_polling=false
++ucxx.blocking_progress=false
+diff --git a/presto/docker/docker-compose/template/docker-compose.native-gpu.yml.jinja b/presto/docker/docker-compose/template/docker-compose.native-gpu.yml.jinja
+index 3379630..8a7ccc4 100644
+--- a/presto/docker/docker-compose/template/docker-compose.native-gpu.yml.jinja
++++ b/presto/docker/docker-compose/template/docker-compose.native-gpu.yml.jinja
+@@ -21,6 +21,7 @@ x-presto-native-worker-gpu: &gpu_worker_base
+     - SYS_NICE  # Required for strict numactl CPU and memory policy.
+     - SYS_ADMIN  # Required for nsys GPU metrics profiling
+   pid: host
++  ipc: host
+   ulimits:
+     memlock: -1
+     stack: 67108864
+@@ -135,6 +136,9 @@ services:
+       UCX_MAX_RNDV_RAILS: "${UCX_MAX_RNDV_RAILS:-2}"
+ {% endif %}
+       UCX_TCP_CM_REUSEADDR: y
++      CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "${CUDA_ENABLE_COREDUMP_ON_EXCEPTION:-1}"
++      CUDA_COREDUMP_FILE: "/opt/presto-server/logs/cuda_core.%h.%p"
++      CUDA_COREDUMP_GENERATION_FLAGS: "${CUDA_COREDUMP_GENERATION_FLAGS:-skip_global_memory,skip_shared_memory,skip_local_memory,skip_constbank_memory}"
+       UCX_PROTO_INFO: y
+       # don't know, leave it for now
+       UCX_TCP_KEEPINTVL: 1ms
+@@ -146,6 +150,7 @@ services:
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/node.properties:/opt/presto-server/etc/node.properties
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/config_native.properties:/opt/presto-server/etc/config.properties
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/catalog/hive.properties:/opt/presto-server/etc/catalog/hive.properties
++      - ../../config/generated/gpu/etc_worker/catalog/s3east.properties:/opt/presto-server/etc/catalog/s3east.properties   # prem: worker copy with native cudf/parquet keys
+   {% endfor %}
+   {% else %}
+   # Combined GPU worker - runs {{ workers|length if workers else 1 }} presto servers in parallel, each pinned to a specific GPU
+@@ -201,6 +206,9 @@ services:
+       UCX_MAX_RNDV_RAILS: "${UCX_MAX_RNDV_RAILS:-2}"
+ {% endif %}
+       UCX_TCP_CM_REUSEADDR: y
++      CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "${CUDA_ENABLE_COREDUMP_ON_EXCEPTION:-1}"
++      CUDA_COREDUMP_FILE: "/opt/presto-server/logs/cuda_core.%h.%p"
++      CUDA_COREDUMP_GENERATION_FLAGS: "${CUDA_COREDUMP_GENERATION_FLAGS:-skip_global_memory,skip_shared_memory,skip_local_memory,skip_constbank_memory}"
+       UCX_PROTO_INFO: y
+       # don't know, leave it for now
+       UCX_TCP_KEEPINTVL: 1ms
+@@ -247,6 +255,9 @@ services:
+       UCX_MAX_RNDV_RAILS: "${UCX_MAX_RNDV_RAILS:-2}"
+ {% endif %}
+       UCX_TCP_CM_REUSEADDR: y
++      CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "${CUDA_ENABLE_COREDUMP_ON_EXCEPTION:-1}"
++      CUDA_COREDUMP_FILE: "/opt/presto-server/logs/cuda_core.%h.%p"
++      CUDA_COREDUMP_GENERATION_FLAGS: "${CUDA_COREDUMP_GENERATION_FLAGS:-skip_global_memory,skip_shared_memory,skip_local_memory,skip_constbank_memory}"
+       UCX_PROTO_INFO: y
+       # don't know, leave it for now
+       UCX_TCP_KEEPINTVL: 1ms
+@@ -265,6 +276,7 @@ services:
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/node.properties:/opt/presto-server/etc{{ gpu_id }}/node.properties
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/config_native.properties:/opt/presto-server/etc{{ gpu_id }}/config.properties
+       - ../../config/generated/gpu/etc_worker_{{ gpu_id }}/catalog/hive.properties:/opt/presto-server/etc{{ gpu_id }}/catalog/hive.properties
++      - ../../config/generated/gpu/etc_worker/catalog/s3east.properties:/opt/presto-server/etc/catalog/s3east.properties   # prem: worker copy with native cudf/parquet keys
+ {%- endfor %}
+ {%- endif %}
+ {%- endif %}
+diff --git a/presto/docker/launch_presto_servers.sh b/presto/docker/launch_presto_servers.sh
+index 4efa678..c380f14 100644
+--- a/presto/docker/launch_presto_servers.sh
++++ b/presto/docker/launch_presto_servers.sh
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: Apache-2.0
+ 
++export CUDA_MODULE_LOADING=EAGER   # 2026-10-02 prem: first-query Xid 13 illegal-instruction crashes (lazy module loading suspected)
+ set -Ee
+ LOGS_DIR="${LOGS_DIR:-/opt/presto-server/logs}"
+ ETC_BASE="${ETC_BASE:-/opt/presto-server/etc}"
+diff --git a/presto/docker/native_build.dockerfile b/presto/docker/native_build.dockerfile
+index b258543..e1f2475 100644
+--- a/presto/docker/native_build.dockerfile
++++ b/presto/docker/native_build.dockerfile
+@@ -10,7 +10,7 @@ ARG GPU=ON
+ ARG BUILD_TYPE=release
+ ARG BUILD_BASE_DIR=/presto_native_${BUILD_TYPE}_gpu_${GPU}_build
+ ARG NUM_THREADS=12
+-ARG EXTRA_CMAKE_FLAGS="\
++ARG EXTRA_CMAKE_FLAGS="-DKvikIO_BUILD_NSYS_PLUGIN=OFF \
+     -DPRESTO_ENABLE_TESTING=OFF \
+     -DPRESTO_ENABLE_PARQUET=ON \
+     -DPRESTO_ENABLE_S3=ON \
+@@ -108,6 +108,8 @@ case "${S3_DIRECT_RECEIVE}" in
+     exit 1;
+     ;;
+ esac;
++# GPU_OFF_NO_UCX_EXCHANGE (prem): Velox builds the UCX exchange only with cuDF; CPU workers must not ask presto_cpp for it
++if [ "${GPU}" = "OFF" ]; then EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS} -DVELOX_ENABLE_UCX_EXCHANGE=OFF"; fi;
+ 
+ if [ "${GPU}" = "ON" ] && [ -n "${EXPECTED_UCX_SOURCE_HASH}" ]; then
+   /opt/verify_ucx_runtime.sh --build-check;
+diff --git a/presto/scripts/s3_direct_receive_dev.sh b/presto/scripts/s3_direct_receive_dev.sh
+index 82da589..98bacb9 100644
+--- a/presto/scripts/s3_direct_receive_dev.sh
++++ b/presto/scripts/s3_direct_receive_dev.sh
+@@ -27,6 +27,8 @@ S3_DIRECT_RECEIVE_KVIKIO_ENV=(
+   KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS
+   KVIKIO_REMOTE_ADAPTIVE_TCP_MSS
+   KVIKIO_TASK_SIZE
++  KVIKIO_HTTP_MAX_ATTEMPTS
++  KVIKIO_LOG_LEVEL
+   KVIKIO_REMOTE_DIRECT_RECEIVE
+   KVIKIO_REMOTE_DIRECT_RECEIVE_SLOT_SIZE
+   KVIKIO_REMOTE_DIRECT_RECEIVE_MAX_PINNED_BYTES
+diff --git a/presto/scripts/s3_direct_receive_dev_test.sh b/presto/scripts/s3_direct_receive_dev_test.sh
+index e1b4d2f..7476121 100755
+--- a/presto/scripts/s3_direct_receive_dev_test.sh
++++ b/presto/scripts/s3_direct_receive_dev_test.sh
+@@ -848,13 +848,13 @@ assert_contains 'function append_config_overrides()' "${CONFIG_GENERATOR}"
+ assert_contains 'template/overrides/${VARIANT_TYPE}' "${CONFIG_GENERATOR}"
+ assert_contains 'template/overrides/ucx-efa' "${CONFIG_GENERATOR}"
+ assert_not_contains 'cudf.enabled=true' "${COMMON_WORKER_CONFIG}"
+-assert_contains 'cudf.streaming_groupby_api_enabled=true' "${GPU_WORKER_PROFILE}"
++assert_contains 'cudf.streaming_groupby_enabled=true' "${GPU_WORKER_PROFILE}"
+ assert_contains 'cudf.exchange_compression=column-adaptive-freq-pfor-min128' "${GPU_WORKER_PROFILE}"
+ assert_contains 'cudf.exchange_compression_pipeline=true' "${GPU_WORKER_PROFILE}"
+ assert_contains 'cudf.partitioned_output_batch_rows=10000000' "${GPU_WORKER_PROFILE}"
+ assert_contains 'cudf.batch_size_min_threshold=40000000' "${GPU_WORKER_PROFILE}"
+ assert_contains 'ucxx.error_handling=false' "${EFA_WORKER_PROFILE}"
+-assert_contains 'ucxx.blocking_polling=false' "${EFA_WORKER_PROFILE}"
++assert_contains 'ucxx.blocking_progress=false' "${EFA_WORKER_PROFILE}"
+ assert_contains 'template/overrides/gpu/etc_worker/catalog/hive.properties' "${GPU_LAUNCHER}"
+ assert_gpu_launcher_rejects_ucx_environment \
+   'UCX_MAX_RDNV_RAILS is misspelled; use UCX_MAX_RNDV_RAILS.' \
+diff --git a/presto/scripts/start_native_gpu_presto_dev.sh b/presto/scripts/start_native_gpu_presto_dev.sh
+index 5d8fd94..6af384b 100755
+--- a/presto/scripts/start_native_gpu_presto_dev.sh
++++ b/presto/scripts/start_native_gpu_presto_dev.sh
+@@ -1018,10 +1018,10 @@ function apply_dev_ucxx_tuning() {
+   for worker_config in "${config_dir}"/etc_worker*/config_native.properties; do
+     [[ -f "$worker_config" ]] || continue
+     remove_properties_file_key "ucxx.error_handling" "$worker_config"
+-    remove_properties_file_key "ucxx.blocking_polling" "$worker_config"
++    remove_properties_file_key "ucxx.blocking_progress" "$worker_config"
+     if [[ ${UCX_EFA:-false} == true ]]; then
+       set_properties_file_value "ucxx.error_handling" "false" "$worker_config"
+-      set_properties_file_value "ucxx.blocking_polling" "false" "$worker_config"
++      set_properties_file_value "ucxx.blocking_progress" "false" "$worker_config"
+     fi
+   done
+ }

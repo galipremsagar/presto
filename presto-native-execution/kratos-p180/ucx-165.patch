@@ -1,0 +1,66 @@
+--- a/src/uct/cuda/cuda_copy/cuda_copy_md.c
++++ b/src/uct/cuda/cuda_copy/cuda_copy_md.c
+@@ -295,17 +295,34 @@
+ }
+ 
+ typedef CUresult (*uct_cuda_cuCtxSetFlags_t)(unsigned);
++typedef CUresult (*uct_cuda_cuCtxGetFlags_t)(unsigned*);
+ 
+ static ucs_status_t uct_cuda_copy_set_ctx_sync_memops(int log_level)
+ {
+ #if HAVE_CUDA_FABRIC
+     static uct_cuda_cuCtxSetFlags_t cuda_cuCtxSetFlags_func =
+         (uct_cuda_cuCtxSetFlags_t)ucs_empty_function;
++    static uct_cuda_cuCtxGetFlags_t cuda_cuCtxGetFlags_func = NULL;
+     CUdriverProcAddressQueryResult sym_status;
++    uct_cuda_cuCtxGetFlags_t get_flags_func;
+     CUresult cu_err;
++    unsigned flags;
+ 
+     if (cuda_cuCtxSetFlags_func ==
+         (uct_cuda_cuCtxSetFlags_t)ucs_empty_function) {
++        get_flags_func = NULL;
++        cu_err         = cuGetProcAddress("cuCtxGetFlags",
++                                          (void**)&get_flags_func, 12010,
++                                          CU_GET_PROC_ADDRESS_DEFAULT,
++                                          &sym_status);
++        if ((cu_err != CUDA_SUCCESS) ||
++            (sym_status != CU_GET_PROC_ADDRESS_SUCCESS)) {
++            get_flags_func = NULL;
++        }
++        cuda_cuCtxGetFlags_func = get_flags_func;
++
++        /* Resolved last: a non-placeholder value tells the other threads that
++           everything above is in place */
+         cu_err = cuGetProcAddress("cuCtxSetFlags",
+                                   (void**)&cuda_cuCtxSetFlags_func, 12010,
+                                   CU_GET_PROC_ADDRESS_DEFAULT, &sym_status);
+@@ -316,6 +333,28 @@
+     }
+ 
+     if (cuda_cuCtxSetFlags_func != NULL) {
++        /* cuCtxSetFlags() replaces every flag of the context, the scheduling
++           policy chosen by the application included, and takes the context
++           write lock. Do nothing when the flag is already set, and keep the
++           other flags when it has to be set. */
++        flags = 0;
++        if ((cuda_cuCtxGetFlags_func != NULL) &&
++            (cuda_cuCtxGetFlags_func(&flags) == CUDA_SUCCESS)) {
++            if (flags & CU_CTX_SYNC_MEMOPS) {
++                return UCS_OK;
++            }
++
++            if (cuda_cuCtxSetFlags_func(flags | CU_CTX_SYNC_MEMOPS) ==
++                CUDA_SUCCESS) {
++                return UCS_OK;
++            }
++
++            if (cuda_cuCtxSetFlags_func((flags & CU_CTX_SCHED_MASK) |
++                                        CU_CTX_SYNC_MEMOPS) == CUDA_SUCCESS) {
++                return UCS_OK;
++            }
++        }
++
+         /* Synchronize future DMA operations for all memory types */
+         UCT_CUDADRV_FUNC(cuda_cuCtxSetFlags_func(CU_CTX_SYNC_MEMOPS),
+                          log_level);

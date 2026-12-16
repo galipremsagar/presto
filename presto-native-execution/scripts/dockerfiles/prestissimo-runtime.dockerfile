@@ -35,6 +35,11 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     ccache -sz -v'
 RUN !(LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/usr/local/lib:/usr/local/lib64 ldd /prestissimo/${BUILD_BASE_DIR}/${BUILD_DIR}/presto_cpp/main/presto_server  | grep "not found") && \
     LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/usr/local/lib:/usr/local/lib64 ldd /prestissimo/${BUILD_BASE_DIR}/${BUILD_DIR}/presto_cpp/main/presto_server | awk 'NF == 4 { system("cp " $3 " /runtime-libraries") }'
+RUN /bin/bash -c 'if [[ "${EXTRA_CMAKE_FLAGS}" =~ -DPRESTO_ENABLE_CUDF=ON ]] || [[ ",${PRESTO_OPTIONAL_FEATURES}," =~ ,cudf, ]]; then \
+      cp -a /usr/local/cuda/targets/x86_64-linux/lib/libnvrtc.so* /runtime-libraries/ && \
+      cp -a /usr/local/cuda/targets/x86_64-linux/lib/libnvrtc-builtins.so* /runtime-libraries/ && \
+      cp -a /usr/local/cuda/targets/x86_64-linux/lib/libnvJitLink.so* /runtime-libraries/; \
+    fi'
 
 #/////////////////////////////////////////////
 #          prestissimo-runtime
@@ -50,5 +55,10 @@ COPY --chmod=0775 --from=prestissimo-image /runtime-libraries/* /usr/lib64/prest
 COPY --chmod=0755 ./etc /opt/presto-server/etc
 COPY --chmod=0775 ./entrypoint.sh /opt/entrypoint.sh
 RUN echo "/usr/lib64/prestissimo-libs" > /etc/ld.so.conf.d/prestissimo.conf && ldconfig
+
+# Local source provenance is injected only in the final stage to preserve build caching.
+ARG PRESTO_BUILD_INFO
+RUN test -n "$PRESTO_BUILD_INFO" && mkdir -p /usr/share/presto && \
+    printf '%s\n' "$PRESTO_BUILD_INFO" > /usr/share/presto/build-info.json
 
 ENTRYPOINT ["/opt/entrypoint.sh"]

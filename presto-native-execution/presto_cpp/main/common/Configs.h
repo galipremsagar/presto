@@ -760,6 +760,14 @@ class SystemConfig : public ConfigBase {
   /// the received http response data.
   static constexpr std::string_view kHttpMaxAllocateBytes{
       "http-server.max-response-allocate-bytes"};
+
+  /// The largest number of bytes an HTTP session (the exchange clients and
+  /// the HTTP server alike) takes from its socket in one read. Proxygen's own
+  /// default is 4000 bytes: an exchange client that receives 2 GB a second
+  /// then makes 500,000 socket reads a second and allocates one buffer per
+  /// read.
+  static constexpr std::string_view kHttpMaxSessionReadBytes{
+      "http.max-session-read-bytes"};
   static constexpr std::string_view kQueryMaxMemoryPerNode{
       "query.max-memory-per-node"};
 
@@ -1025,6 +1033,11 @@ class SystemConfig : public ConfigBase {
   static SystemConfig* instance();
 
   int httpServerHttpPort() const;
+
+  /// Returns the UCX listener port derived from the port the worker advertises
+  /// in its task URLs: the HTTPS port when HTTPS is enabled, else the HTTP
+  /// port. Throws if that port is 0, since it is then unknown at startup.
+  int cudfExchangeServerPort() const;
 
   bool httpServerReusePort() const;
 
@@ -1295,6 +1308,8 @@ class SystemConfig : public ConfigBase {
   bool registerTestFunctions() const;
 
   uint64_t httpMaxAllocateBytes() const;
+
+  uint32_t httpMaxSessionReadBytes() const;
 
   uint64_t queryMaxMemoryPerNode() const;
 

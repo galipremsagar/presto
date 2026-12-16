@@ -13,6 +13,7 @@
  */
 
 #include "presto_cpp/main/TaskManager.h"
+#include "velox/exec/OutputTransportRegistry.h"
 
 #include <chrono>
 #include <utility>
@@ -974,6 +975,27 @@ std::unique_ptr<TaskInfo> TaskManager::deleteTask(
       prestoTask->info.taskStatus.state = protocol::TaskState::ABORTED;
     }
     taskInfo = std::make_unique<TaskInfo>(prestoTask->info);
+  }
+
+  // Patch 108: end this task's output queues in every registered output
+  // transport. Task::terminate() removes the queue of a task whose output
+  // buffer initialization finished; a task aborted before it started (or
+  // before the initialization began), and a DELETE that arrives before the
+  // CREATE, leave the queues a consumer's fetch created ahead of the task
+  // ("placeholder" queues) waiting for a task that never comes: their
+  // exchange servers sat "WaitingForDataFromQueue" for minutes and pinned the
+  // Tasks (zombies) after a 227-stage telemetry query failed on 2026-11-09.
+  // removeTask() is idempotent for a queue that is already gone.
+  for (const auto& [transport, entry] :
+       velox::exec::OutputTransportRegistry::getAll()) {
+    if (entry != nullptr && entry->manager != nullptr) {
+      try {
+        entry->manager->removeTask(taskId);
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "Patch 108: removeTask(" << taskId << ") on the '"
+                     << transport << "' output transport threw: " << e.what();
+      }
+    }
   }
 
   // The deferral above assumes cleanOldTasks() will eventually reclaim the

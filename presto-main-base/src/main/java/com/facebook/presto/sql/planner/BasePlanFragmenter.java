@@ -58,6 +58,7 @@ import com.facebook.presto.sql.planner.plan.TableFunctionNode;
 import com.facebook.presto.sql.planner.plan.TableFunctionProcessorNode;
 import com.facebook.presto.sql.planner.plan.TransportType;
 import com.facebook.presto.sql.planner.sanity.PlanChecker;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -383,18 +384,9 @@ public abstract class BasePlanFragmenter
 
         setDistributionForExchange(exchange.getType(), partitioningScheme, context);
 
-        // Use ANY (e.g. UCX) for worker-to-worker exchanges, but fall back to
-        // HTTP when a child fragment runs on the coordinator (which only speaks HTTP).
-        TransportType transportType = TransportType.HTTP;
-        boolean anyChildOnCoordinator = exchange.getSources().stream()
-                .anyMatch(PlannerUtils::containsCoordinatorOnlyNode);
-        if (!anyChildOnCoordinator) {
-            transportType = TransportType.ANY;
-        }
-        log.debug("[ANY_EXCHANGE] exchange=%s transport=%s partitioning=%s",
-                exchange.getId(),
-                transportType,
-                context.get().getPartitioningHandle());
+        // Patch 38: decide the edge from both of its ends. The consumer's coordinator-only distribution is final here
+        // because visitTableFinish() and the other coordinator-only visitors set it before rewriting their source.
+        TransportType transportType = remoteStreamingExchangeTransportType(exchange, context.get());
 
         ImmutableList.Builder<SubPlan> builder = ImmutableList.builder();
         for (int sourceIndex = 0; sourceIndex < exchange.getSources().size(); sourceIndex++) {
@@ -416,6 +408,28 @@ public abstract class BasePlanFragmenter
         List<SubPlan> children = builder.build();
         context.get().addChildren(children);
 
+        // Patch 38: a remote exchange edge is described by two plan nodes in two different fragments: the producer
+        // fragment's output transport and the consumer fragment's RemoteSourceNode transport. Each worker resolves its
+        // own end independently, so nothing downstream can cross-check them. The fragmenter is the only place that sees
+        // both ends, so assert here that they agree.
+        for (SubPlan child : children) {
+            verify(
+                    child.getFragment().getOutputTransportType() == transportType,
+                    "Exchange %s reads over %s but producer fragment %s writes over %s",
+                    exchange.getId(),
+                    transportType,
+                    child.getFragment().getId(),
+                    child.getFragment().getOutputTransportType());
+            // The producer fragment's distribution is only final once it has been built, so re-check what
+            // remoteStreamingExchangeTransportType() predicted from the unfragmented sources.
+            verify(
+                    transportType == TransportType.HTTP || !child.getFragment().getPartitioning().isCoordinatorOnly(),
+                    "Exchange %s uses %s but producer fragment %s runs on the coordinator, which only speaks HTTP",
+                    exchange.getId(),
+                    transportType,
+                    child.getFragment().getId());
+        }
+
         List<PlanFragmentId> childrenIds = children.stream()
                 .map(SubPlan::getFragment)
                 .map(PlanFragment::getId)
@@ -432,6 +446,39 @@ public abstract class BasePlanFragmenter
                 exchange.getType(),
                 exchange.getPartitioningScheme().getEncoding(),
                 transportType);
+    }
+
+    /**
+     * Picks the transport for one remote streaming exchange edge. The value is annotated on both ends of the edge:
+     * on the producer fragment's output ({@link PlanFragment#getOutputTransportType()}) and on the consumer's
+     * {@link RemoteSourceNode}.
+     * <p>
+     * {@code ANY} is permission, not instruction: a native worker resolves it against the transports it has
+     * registered (the UCX exchange when it is enabled for the query) and otherwise falls back to the in-memory output
+     * buffers that are drained over HTTP; whether UCX is used is decided on the worker, not here. The coordinator,
+     * however, speaks only HTTP, so an edge that touches it on either end must stay on {@code HTTP}: a producer on
+     * the coordinator cannot write anything else, and a consumer on the coordinator (TableFinish of CTAS/INSERT,
+     * StatisticsWriter of ANALYZE, ExplainAnalyze, MetadataDelete) never finds a buffer written over any other
+     * transport, which hangs the query (patch 38: every CTAS hung on the GPU cluster).
+     */
+    @VisibleForTesting
+    static TransportType remoteStreamingExchangeTransportType(ExchangeNode exchange, FragmentProperties consumerProperties)
+    {
+        // Fall back to HTTP when either side of the edge touches the coordinator:
+        //  - a child (producer) fragment contains coordinator-only nodes, OR
+        //  - the current (consumer) fragment runs on the coordinator; visitTableFinish() and the other
+        //    coordinator-only visitors set that distribution before rewriting their source, so it is final here.
+        boolean producerOnCoordinator = exchange.getSources().stream()
+                .anyMatch(PlannerUtils::containsCoordinatorOnlyNode);
+        boolean consumerOnCoordinator = consumerProperties.hasCoordinatorOnlyDistribution();
+        TransportType transportType = producerOnCoordinator || consumerOnCoordinator ? TransportType.HTTP : TransportType.ANY;
+        log.debug("[ANY_EXCHANGE] exchange=%s transport=%s partitioning=%s producerOnCoordinator=%s consumerOnCoordinator=%s",
+                exchange.getId(),
+                transportType,
+                exchange.getPartitioningScheme().getPartitioning().getHandle(),
+                producerOnCoordinator,
+                consumerOnCoordinator);
+        return transportType;
     }
 
     protected void setDistributionForExchange(ExchangeNode.Type exchangeType, PartitioningScheme partitioningScheme, RewriteContext<FragmentProperties> context)
@@ -661,6 +708,11 @@ public abstract class BasePlanFragmenter
             partitioningHandle = Optional.of(COORDINATOR_DISTRIBUTION);
 
             return this;
+        }
+
+        public boolean hasCoordinatorOnlyDistribution()
+        {
+            return partitioningHandle.isPresent() && partitioningHandle.get().isCoordinatorOnly();
         }
 
         public FragmentProperties addPartitionedSource(PlanNodeId source)

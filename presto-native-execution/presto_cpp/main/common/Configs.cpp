@@ -36,6 +36,8 @@ namespace facebook::presto {
 
 namespace {
 
+constexpr int kUcxPortOffset = 3;
+
 // folly::to<> does not generate 'true' and 'false', so we do it ourselves.
 std::string bool2String(bool value) {
   return value ? "true" : "false";
@@ -257,6 +259,7 @@ SystemConfig::SystemConfig() {
           BOOL_PROP(kHttpEnableEndpointLatencyFilter, false),
           BOOL_PROP(kHttpEnableRequestSizeHistogram, false),
           NUM_PROP(kHttpMaxAllocateBytes, 65536),
+          NUM_PROP(kHttpMaxSessionReadBytes, 262144),
           STR_PROP(kQueryMaxMemoryPerNode, "4GB"),
           BOOL_PROP(kEnableMemoryLeakCheck, true),
           NONE_PROP(kRemoteFunctionServerThriftPort),
@@ -277,7 +280,9 @@ SystemConfig::SystemConfig() {
           BOOL_PROP(kExchangeEnableConnectionPool, true),
           BOOL_PROP(kExchangeEnableBufferCopy, true),
           BOOL_PROP(kExchangeImmediateBufferTransfer, true),
-          STR_PROP(kExchangeMaxBufferSize, "32MB"),
+          // The GPU page output builds 8 MiB pages: 32 MB held four of them,
+          // so producers and consumers took turns (measured 2026-12-02).
+          STR_PROP(kExchangeMaxBufferSize, "128MB"),
           NUM_PROP(kTaskRunTimeSliceMicros, 50'000),
           BOOL_PROP(kIncludeNodeInSpillPath, false),
           NUM_PROP(kOldTaskCleanUpMs, 60'000),
@@ -288,7 +293,9 @@ SystemConfig::SystemConfig() {
           STR_PROP(kInternalCommunicationSharedSecret, ""),
           NUM_PROP(kInternalCommunicationJwtExpirationSeconds, 300),
           BOOL_PROP(kUseLegacyArrayAgg, false),
-          STR_PROP(kSinkMaxBufferSize, "32MB"),
+          // See kExchangeMaxBufferSize: a task's output buffer has to hold a
+          // few 8 MiB pages per destination.
+          STR_PROP(kSinkMaxBufferSize, "128MB"),
           STR_PROP(kDriverMaxPagePartitioningBufferSize, "32MB"),
           BOOL_PROP(kCacheVeloxTtlEnabled, false),
           STR_PROP(kCacheVeloxTtlThreshold, "2d"),
@@ -329,6 +336,20 @@ SystemConfig* SystemConfig::instance() {
 
 int SystemConfig::httpServerHttpPort() const {
   return requiredProperty<int>(kHttpServerHttpPort);
+}
+
+int SystemConfig::cudfExchangeServerPort() const {
+  // UcxExchangeSource derives a peer's UCX port from the port in its task URL
+  // using the same offset. The worker puts its HTTPS port there when HTTPS is
+  // enabled, and its HTTP port otherwise.
+  const int advertisedPort =
+      httpServerHttpsEnabled() ? httpServerHttpsPort() : httpServerHttpPort();
+  VELOX_USER_CHECK_GT(
+      advertisedPort,
+      0,
+      "The cuDF UCX exchange needs a fixed server port: the UCX listener "
+      "starts before the HTTP server picks one");
+  return advertisedPort + kUcxPortOffset;
 }
 
 bool SystemConfig::httpServerReusePort() const {
@@ -1037,6 +1058,10 @@ bool SystemConfig::enableHttpRequestSizeHistogram() const {
 
 uint64_t SystemConfig::httpMaxAllocateBytes() const {
   return optionalProperty<uint64_t>(kHttpMaxAllocateBytes).value();
+}
+
+uint32_t SystemConfig::httpMaxSessionReadBytes() const {
+  return optionalProperty<uint32_t>(kHttpMaxSessionReadBytes).value();
 }
 
 uint64_t SystemConfig::queryMaxMemoryPerNode() const {

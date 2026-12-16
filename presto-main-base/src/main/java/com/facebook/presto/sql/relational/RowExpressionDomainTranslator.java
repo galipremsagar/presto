@@ -320,6 +320,11 @@ public final class RowExpressionDomainTranslator
                     List<RowExpression> values = node.getArguments().subList(1, node.getArguments().size());
                     checkState(!values.isEmpty(), "values should never be empty");
 
+                    Optional<ExtractionResult<T>> constantList = extractConstantInList(target, values, complement);
+                    if (constantList.isPresent()) {
+                        return constantList.get();
+                    }
+
                     ImmutableList.Builder<RowExpression> disjuncts = ImmutableList.builder();
                     for (RowExpression expression : values) {
                         disjuncts.add(call(EQUAL.name(), functionAndTypeManager.resolveOperator(EQUAL, fromTypes(target.getType(), expression.getType())), BOOLEAN, target, expression));
@@ -349,6 +354,57 @@ public final class RowExpressionDomainTranslator
                 default:
                     return visitRowExpression(node, complement);
             }
+        }
+
+        /**
+         * {@code column IN (c1, ..., cn)} where every value is a non-null constant of the column's own orderable type.
+         * <p>
+         * The general path in {@link #visitSpecialForm} rewrites the list to a balanced tree of n equality comparisons
+         * and visits it. Every leaf resolves the equality operator, builds an expression interpreter for the constant
+         * and makes a one-value domain; every OR node unions the domains of its two sides and then unions them twice
+         * more for the superset test. Each union sorts the ranges and fills a new tree map, so a list of n values costs
+         * about 3 n log2(n) range insertions with their comparisons, where one pass over the n values is enough. The
+         * optimizer translates the same filter several times per statement (PickTableLayout, AddExchanges, property
+         * derivation, WindowFilterPushDown, IndexJoinOptimizer).
+         * <p>
+         * This builds the same result directly: the union of the n single-value ranges, NULL not allowed, nothing left
+         * to check. Any other shape returns empty and takes the general path: NOT IN, a target that is not a plain
+         * column, a value that is not a constant, a NULL in the list, a value of another type, a type that is not
+         * orderable, a column the extractor does not accept.
+         */
+        private Optional<ExtractionResult<T>> extractConstantInList(RowExpression target, List<RowExpression> values, boolean complement)
+        {
+            if (complement || !(target instanceof VariableReferenceExpression)) {
+                return Optional.empty();
+            }
+            Type type = target.getType();
+            if (!type.isOrderable()) {
+                return Optional.empty();
+            }
+
+            List<Range> ranges = new ArrayList<>(values.size());
+            for (RowExpression value : values) {
+                if (!(value instanceof ConstantExpression) || !type.equals(value.getType())) {
+                    return Optional.empty();
+                }
+                Object constant = ((ConstantExpression) value).getValue();
+                if (constant == null) {
+                    return Optional.empty();
+                }
+                ranges.add(Range.equal(type, constant));
+            }
+
+            Domain domain = Domain.create(ValueSet.copyOfRanges(type, ranges), false);
+            Optional<T> column = columnExtractor.extract(target, domain);
+            if (!column.isPresent()) {
+                return Optional.empty();
+            }
+            TupleDomain<T> tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(column.get(), domain));
+            if (tupleDomain.isAll() || tupleDomain.isNone()) {
+                // Not reachable with single values and NULL excluded. The general path decides what remains to check.
+                return Optional.empty();
+            }
+            return Optional.of(new ExtractionResult<>(tupleDomain, TRUE_CONSTANT));
         }
 
         @Override

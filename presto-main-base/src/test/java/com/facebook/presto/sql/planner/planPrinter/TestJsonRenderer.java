@@ -23,6 +23,7 @@ import com.facebook.presto.spi.TableHandle;
 import com.facebook.presto.spi.VariableAllocator;
 import com.facebook.presto.spi.plan.Assignments;
 import com.facebook.presto.spi.plan.LimitNode;
+import com.facebook.presto.spi.plan.PlanFragmentId;
 import com.facebook.presto.spi.plan.PlanNode;
 import com.facebook.presto.spi.plan.PlanNodeId;
 import com.facebook.presto.spi.plan.PlanNodeIdAllocator;
@@ -43,6 +44,7 @@ import org.testng.annotations.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.IntStream;
 
 import static com.facebook.presto.SessionTestUtils.TEST_SESSION;
 import static com.facebook.presto.common.type.VarcharType.VARCHAR;
@@ -50,6 +52,7 @@ import static com.facebook.presto.metadata.AbstractMockMetadata.dummyMetadata;
 import static com.facebook.presto.testing.TestingEnvironment.FUNCTION_AND_TYPE_MANAGER;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 public class TestJsonRenderer
 {
@@ -79,6 +82,43 @@ public class TestJsonRenderer
         verify(mapper);
         mapper = buildMultiNodePlan();
         verify(mapper);
+    }
+
+    @Test
+    public void testRenderersShareCodecs()
+    {
+        // The planner creates one JsonRenderer per plan fragment, on many planning threads. All instances write with
+        // the same two codecs. Every instance must write the same text for the same plan, also when several write at
+        // the same time, and the text must stay readable by an independent codec.
+        Map<PlanRepresentation, JsonRenderer.JsonRenderedNode> mapper = buildMultiNodePlan();
+        for (Map.Entry<PlanRepresentation, JsonRenderer.JsonRenderedNode> entry : mapper.entrySet()) {
+            PlanRepresentation plan = entry.getKey();
+            String expected = JSON_RENDERER.render(plan);
+            for (int i = 0; i < 100; i++) {
+                assertEquals(new JsonRenderer(FUNCTION_AND_TYPE_MANAGER).render(plan), expected);
+            }
+            long different = IntStream.range(0, 400)
+                    .parallel()
+                    .mapToObj(i -> new JsonRenderer(FUNCTION_AND_TYPE_MANAGER).render(plan))
+                    .filter(rendered -> !rendered.equals(expected))
+                    .count();
+            assertEquals(different, 0L);
+            assertEquals(PLAN_CODEC.fromJson(expected), entry.getValue());
+        }
+    }
+
+    @Test
+    public void testFragmentMapFromSeparateRenderers()
+    {
+        // The map of fragment plans (the plan of a finished statement) is written by the second shared codec.
+        Map<PlanFragmentId, JsonRenderer.JsonPlanFragment> fragments = ImmutableMap.of(
+                new PlanFragmentId(0), new JsonRenderer.JsonPlanFragment("{\"id\":\"1\"}"),
+                new PlanFragmentId(1), new JsonRenderer.JsonPlanFragment("{\"id\":\"2\"}"));
+        String expected = JSON_RENDERER.render(fragments);
+        assertTrue(expected.contains("\"plan\""));
+        for (int i = 0; i < 10; i++) {
+            assertEquals(new JsonRenderer(FUNCTION_AND_TYPE_MANAGER).render(fragments), expected);
+        }
     }
 
     private PlanRepresentation getPlanRepresentation(PlanNode root)

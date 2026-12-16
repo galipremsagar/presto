@@ -32,11 +32,13 @@ public class NodeSchedulerConfig
 
     private int minCandidates = 10;
     private boolean includeCoordinator = true;
-    private int maxSplitsPerNode = 100;
+    // A scan of thousands of small files is otherwise handed to a native worker a few splits at a time while other
+    // queries hold the node at its limit: the worker waits for splits it could read at once.
+    private int maxSplitsPerNode = 100_000;
     private int maxSplitsPerTask = 10;
     private boolean scheduleSplitsBasedOnTaskLoad;
-    private int maxPendingSplitsPerTask = 10;
-    private int maxUnacknowledgedSplitsPerTask = 500;
+    private int maxPendingSplitsPerTask = 100_000;
+    private int maxUnacknowledgedSplitsPerTask = 100_000;
     private String networkTopology = NetworkTopologyType.LEGACY;
     private NodeSelectionHashStrategy nodeSelectionHashStrategy = NodeSelectionHashStrategy.MODULAR_HASHING;
     private int minVirtualNodeCount = 1000;

@@ -16,6 +16,7 @@ package com.facebook.presto.sql.planner.optimizations;
 import com.facebook.presto.Session;
 import com.facebook.presto.SystemSessionProperties;
 import com.facebook.presto.common.function.OperatorType;
+import com.facebook.presto.common.predicate.Domain;
 import com.facebook.presto.common.type.BooleanType;
 import com.facebook.presto.common.type.VarcharType;
 import com.facebook.presto.expressions.DynamicFilters;
@@ -42,6 +43,7 @@ import com.facebook.presto.spi.plan.SpatialJoinNode;
 import com.facebook.presto.spi.plan.TableScanNode;
 import com.facebook.presto.spi.plan.UnionNode;
 import com.facebook.presto.spi.plan.UnnestNode;
+import com.facebook.presto.spi.plan.ValuesNode;
 import com.facebook.presto.spi.plan.WindowNode;
 import com.facebook.presto.spi.relation.CallExpression;
 import com.facebook.presto.spi.relation.ConstantExpression;
@@ -84,6 +86,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import static com.facebook.presto.SystemSessionProperties.isInferJoinKeysFromConstantRows;
 import static com.facebook.presto.SystemSessionProperties.shouldGenerateDomainFilters;
 import static com.facebook.presto.SystemSessionProperties.shouldInferInequalityPredicates;
 import static com.facebook.presto.common.function.OperatorType.BETWEEN;
@@ -181,6 +184,9 @@ public class PredicatePushDown
     private static class Rewriter
             extends SimplePlanRewriter<RowExpression>
     {
+        // Most rows a constant join side may have for its keys to become a filter on the other side
+        private static final int MAX_CONSTANT_ROWS_FOR_JOIN_KEYS = 1_000;
+
         private final VariableAllocator variableAllocator;
         private final PlanNodeIdAllocator idAllocator;
         private final Metadata metadata;
@@ -517,6 +523,21 @@ public class PredicatePushDown
                     break;
                 default:
                     throw new UnsupportedOperationException("Unsupported join type: " + node.getType());
+            }
+
+            if (isInferJoinKeysFromConstantRows(session)) {
+                // A side that is a short list of constant rows names every key the other side can match. The other
+                // side is filtered by them unless it is the preserved side of an outer join.
+                if (node.getType() == INNER || node.getType() == LEFT) {
+                    rightPredicate = logicalRowExpressions.combineConjuncts(
+                            rightPredicate,
+                            inferKeyPredicateFromConstantRows(node.getLeft(), node.getCriteria(), true, rightEffectivePredicate));
+                }
+                if (node.getType() == INNER || node.getType() == RIGHT) {
+                    leftPredicate = logicalRowExpressions.combineConjuncts(
+                            leftPredicate,
+                            inferKeyPredicateFromConstantRows(node.getRight(), node.getCriteria(), false, leftEffectivePredicate));
+                }
             }
 
             newJoinPredicate = simplifyExpression(newJoinPredicate);
@@ -1450,6 +1471,84 @@ public class PredicatePushDown
         }
 
         // Temporary implementation for joins because the SimplifyExpressions optimizers can not run properly on join clauses
+        /**
+         * Returns the keys of {@code constantSide}, a short list of constant rows (a VALUES list, possibly under
+         * projections), as a predicate on the keys of the other side of an equi-join: a row of the other side with any
+         * other key matches nothing. A shuffle of the other side then carries the matching rows only. Returns TRUE when
+         * the side is not such a list, and leaves out what {@code otherEffectivePredicate} states already.
+         */
+        private RowExpression inferKeyPredicateFromConstantRows(
+                PlanNode constantSide,
+                List<EquiJoinClause> criteria,
+                boolean constantSideIsLeft,
+                RowExpression otherEffectivePredicate)
+        {
+            if (criteria.isEmpty()) {
+                return TRUE_CONSTANT;
+            }
+
+            // The keys as expressions over the outputs of the VALUES list
+            List<RowExpression> keyExpressions = new ArrayList<>();
+            for (EquiJoinClause clause : criteria) {
+                keyExpressions.add(constantSideIsLeft ? clause.getLeft() : clause.getRight());
+            }
+            PlanNode source = constantSide;
+            while (source instanceof ProjectNode) {
+                Map<VariableReferenceExpression, RowExpression> assignments = ((ProjectNode) source).getAssignments().getMap();
+                List<RowExpression> inlined = new ArrayList<>();
+                for (RowExpression keyExpression : keyExpressions) {
+                    inlined.add(RowExpressionVariableInliner.inlineVariables(assignments, keyExpression));
+                }
+                keyExpressions = inlined;
+                source = ((ProjectNode) source).getSource();
+            }
+            if (!(source instanceof ValuesNode)) {
+                return TRUE_CONSTANT;
+            }
+            ValuesNode values = (ValuesNode) source;
+            if (values.getRows().isEmpty() || values.getRows().size() > MAX_CONSTANT_ROWS_FOR_JOIN_KEYS) {
+                return TRUE_CONSTANT;
+            }
+
+            Set<RowExpression> knownConjuncts = ImmutableSet.copyOf(extractConjuncts(otherEffectivePredicate));
+            ImmutableList.Builder<RowExpression> conjuncts = ImmutableList.builder();
+            for (int i = 0; i < criteria.size(); i++) {
+                VariableReferenceExpression otherKey = constantSideIsLeft ? criteria.get(i).getRight() : criteria.get(i).getLeft();
+                RowExpression keyExpression = keyExpressions.get(i);
+                if (!otherKey.getType().isOrderable() ||
+                        !otherKey.getType().equals(keyExpression.getType()) ||
+                        !determinismEvaluator.isDeterministic(keyExpression)) {
+                    continue;
+                }
+                List<Object> keys = new ArrayList<>();
+                boolean constantKeys = true;
+                for (List<RowExpression> row : values.getRows()) {
+                    Map<VariableReferenceExpression, RowExpression> rowValues = new HashMap<>();
+                    for (int column = 0; column < values.getOutputVariables().size(); column++) {
+                        rowValues.put(values.getOutputVariables().get(column), row.get(column));
+                    }
+                    RowExpression key = simplifyExpression(RowExpressionVariableInliner.inlineVariables(rowValues, keyExpression));
+                    if (!(key instanceof ConstantExpression) || !otherKey.getType().equals(key.getType())) {
+                        constantKeys = false;
+                        break;
+                    }
+                    Object value = ((ConstantExpression) key).getValue();
+                    // A NULL key matches nothing
+                    if (value != null) {
+                        keys.add(value);
+                    }
+                }
+                if (!constantKeys || keys.isEmpty()) {
+                    continue;
+                }
+                RowExpression conjunct = rowExpressionDomainTranslator.toPredicate(Domain.multipleValues(otherKey.getType(), keys), otherKey);
+                if (!knownConjuncts.contains(conjunct)) {
+                    conjuncts.add(conjunct);
+                }
+            }
+            return logicalRowExpressions.combineConjuncts(conjuncts.build());
+        }
+
         private RowExpression simplifyExpression(RowExpression expression)
         {
             return expressionOptimizerProvider.getExpressionOptimizer(session.toConnectorSession()).optimize(expression, ExpressionOptimizer.Level.SERIALIZABLE, session.toConnectorSession());

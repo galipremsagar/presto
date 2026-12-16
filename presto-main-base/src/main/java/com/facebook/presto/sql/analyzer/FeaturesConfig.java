@@ -48,7 +48,7 @@ import static com.facebook.airlift.units.DataSize.Unit.MEGABYTE;
 import static com.facebook.presto.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static com.facebook.presto.spi.security.ViewSecurity.DEFINER;
 import static com.facebook.presto.sql.analyzer.FeaturesConfig.AggregationPartitioningMergingStrategy.LEGACY;
-import static com.facebook.presto.sql.analyzer.FeaturesConfig.JoinNotNullInferenceStrategy.NONE;
+import static com.facebook.presto.sql.analyzer.FeaturesConfig.JoinNotNullInferenceStrategy.INFER_FROM_STANDARD_OPERATORS;
 import static com.facebook.presto.sql.analyzer.FeaturesConfig.TaskSpillingStrategy.ORDER_BY_CREATE_TIME;
 import static com.facebook.presto.sql.expressions.ExpressionOptimizerManager.DEFAULT_EXPRESSION_OPTIMIZER_NAME;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -85,7 +85,9 @@ public class FeaturesConfig
     private double networkCostWeight = 15;
     private boolean distributedIndexJoinsEnabled;
     private JoinDistributionType joinDistributionType = JoinDistributionType.AUTOMATIC;
-    private DataSize joinMaxBroadcastTableSize = new DataSize(100, MEGABYTE);
+    // A GPU worker builds a hash table of tens of millions of rows in a fraction of a second: replicating a build
+    // side of a few gigabytes costs less than shuffling the probe side to it.
+    private DataSize joinMaxBroadcastTableSize = new DataSize(4096, MEGABYTE);
     private boolean sizeBasedJoinDistributionTypeEnabled = true;
     private boolean colocatedJoinsEnabled = true;
     private boolean groupedExecutionEnabled = true;
@@ -310,7 +312,7 @@ public class FeaturesConfig
     private boolean rewriteCrossJoinWithArrayContainsFilterToInnerJoin = true;
     private LeftJoinArrayContainsToInnerJoinStrategy leftJoinWithArrayContainsToEquiJoinStrategy = LeftJoinArrayContainsToInnerJoinStrategy.DISABLED;
     private boolean rewriteCrossJoinWithArrayNotContainsFilterToAntiJoin = true;
-    private JoinNotNullInferenceStrategy joinNotNullInferenceStrategy = NONE;
+    private JoinNotNullInferenceStrategy joinNotNullInferenceStrategy = INFER_FROM_STANDARD_OPERATORS;
     private boolean leftJoinNullFilterToSemiJoin = true;
     private boolean broadcastJoinWithSmallBuildUnknownProbe;
     private boolean addPartialNodeForRowNumberWithLimit = true;
@@ -333,6 +335,7 @@ public class FeaturesConfig
     private boolean removeRedundantCastToVarcharInJoin = true;
     private boolean skipHashGenerationForJoinWithTableScanInput;
     private boolean generateDomainFilters;
+    private boolean inferJoinKeysFromConstantRows = true;
     private boolean printEstimatedStatsFromCache;
     private boolean removeCrossJoinWithSingleConstantRow = true;
     private ViewSecurity defaultViewSecurityMode = DEFINER;
@@ -3397,6 +3400,19 @@ public class FeaturesConfig
     public boolean getGenerateDomainFilters()
     {
         return generateDomainFilters;
+    }
+
+    public boolean isInferJoinKeysFromConstantRows()
+    {
+        return inferJoinKeysFromConstantRows;
+    }
+
+    @Config("optimizer.infer-join-keys-from-constant-rows")
+    @ConfigDescription("Filter one side of an equi-join by the keys of the other side when that side is a short list of constant rows")
+    public FeaturesConfig setInferJoinKeysFromConstantRows(boolean inferJoinKeysFromConstantRows)
+    {
+        this.inferJoinKeysFromConstantRows = inferJoinKeysFromConstantRows;
+        return this;
     }
 
     @Config("optimizer.generate-domain-filters")

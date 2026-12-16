@@ -186,9 +186,11 @@ public class WindowFilterPushDown
         {
             PlanNode source = context.rewrite(node.getSource());
 
-            TupleDomain<VariableReferenceExpression> tupleDomain = domainTranslator.fromPredicate(session.toConnectorSession(), node.getPredicate()).getTupleDomain();
-
+            // The predicate is translated to a domain only to find an upper bound on a row number. A filter over
+            // anything else is left alone, and its predicate is not translated: the translation of a long IN list is
+            // the most expensive single step of this optimizer.
             if (source instanceof RowNumberNode) {
+                TupleDomain<VariableReferenceExpression> tupleDomain = domainTranslator.fromPredicate(session.toConnectorSession(), node.getPredicate()).getTupleDomain();
                 VariableReferenceExpression rowNumberVariable = ((RowNumberNode) source).getRowNumberVariable();
                 OptionalInt upperBound = extractUpperBound(tupleDomain, rowNumberVariable);
 
@@ -201,6 +203,7 @@ public class WindowFilterPushDown
             else if (source instanceof WindowNode) {
                 WindowNode windowNode = (WindowNode) source;
                 if (canReplaceWithTopNRowNumber(windowNode)) {
+                    TupleDomain<VariableReferenceExpression> tupleDomain = domainTranslator.fromPredicate(session.toConnectorSession(), node.getPredicate()).getTupleDomain();
                     VariableReferenceExpression rowNumberVariable = windowNode.getCreatedVariable().stream().collect(onlyElement());
                     OptionalInt upperBound = extractUpperBound(tupleDomain, rowNumberVariable);
 

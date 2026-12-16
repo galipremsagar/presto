@@ -12,6 +12,7 @@
  * limitations under the License.
  */
 #include "presto_cpp/main/connectors/Registration.h"
+#include "presto_cpp/main/connectors/DeltaPrestoToVeloxConnector.h"
 #include "presto_cpp/main/connectors/HivePrestoToVeloxConnector.h"
 #include "presto_cpp/main/connectors/IcebergPrestoToVeloxConnector.h"
 #include "presto_cpp/main/connectors/SystemConnector.h"
@@ -24,19 +25,30 @@
 #endif
 
 #include "velox/connectors/hive/HiveConnector.h"
+#include "velox/connectors/hive/delta/DeltaSplitReader.h"
 #include "velox/connectors/hive/iceberg/IcebergConnector.h"
 #include "velox/connectors/tpcds/TpcdsConnector.h"
 #include "velox/connectors/tpch/TpchConnector.h"
 #ifdef PRESTO_ENABLE_CUDF
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
+#include "velox/experimental/cudf/connectors/hive/delta/CudfDeltaConnector.h"
+#include "velox/experimental/cudf/connectors/hive/iceberg/CudfIcebergConnector.h"
 #endif
 
 namespace facebook::presto {
 namespace {
 
 constexpr char const* kHiveHadoop2ConnectorName = "hive-hadoop2";
+constexpr char const* kDeltaConnectorName = "delta";
 constexpr char const* kIcebergConnectorName = "iceberg";
+#ifdef PRESTO_ENABLE_CUDF
+// The cuDF Iceberg connector is registered under its own name so it coexists
+// with (rather than replaces) the CPU Iceberg connector. Catalogs opt into
+// GPU-accelerated Iceberg reads via connector.name=cudf-iceberg; catalogs with
+// connector.name=iceberg continue to use the CPU connector.
+constexpr char const* kCudfIcebergConnectorName = "cudf-iceberg";
+#endif
 
 using ConnectorRegistry =
     std::unordered_map<std::string, std::function<void(const std::string&)>>;
@@ -111,7 +123,23 @@ void registerConnectors() {
   registerPrestoToVeloxConnector(
       std::make_unique<HivePrestoToVeloxConnector>(kHiveHadoop2ConnectorName));
   registerPrestoToVeloxConnector(
+      std::make_unique<DeltaPrestoToVeloxConnector>(kDeltaConnectorName));
+  // The base Hive connector no longer knows about Delta; the Delta split
+  // reader installs itself into HiveSplitReader's factory registry via this
+  // explicit call so a downstream binary that pulls Presto in gets Delta
+  // dispatch even though nothing statically references the Delta TU.
+  velox::connector::hive::delta::registerHiveDeltaSplitReader();
+  registerPrestoToVeloxConnector(
       std::make_unique<IcebergPrestoToVeloxConnector>(kIcebergConnectorName));
+#ifdef PRESTO_ENABLE_CUDF
+  // The cuDF Iceberg connector speaks the same Presto protocol as the CPU
+  // Iceberg connector; only the underlying data source differs. Register the
+  // same protocol translator under the cuDF Iceberg connector name so catalogs
+  // with connector.name=cudf-iceberg coexist with CPU iceberg catalogs.
+  registerPrestoToVeloxConnector(
+      std::make_unique<IcebergPrestoToVeloxConnector>(
+          kCudfIcebergConnectorName));
+#endif
   registerPrestoToVeloxConnector(
       std::make_unique<TpchPrestoToVeloxConnector>(
           velox::connector::tpch::TpchConnectorFactory::kTpchConnectorName));
@@ -182,9 +210,36 @@ void registerConnectorFactories() {
       std::make_shared<
           facebook::velox::connector::tpch::TpchConnectorFactory>());
 
+#ifdef PRESTO_ENABLE_CUDF
+  // Register the cuDF Delta Lake connector factory.
+  facebook::presto::registerConnectorFactory(std::make_shared<
+      facebook::velox::cudf_velox::connector::hive::delta::
+          CudfDeltaConnectorFactory>(kDeltaConnectorName));
+#else
+  // Register Delta Lake connector factory using the CPU Hive implementation.
+  facebook::presto::registerConnectorFactory(
+      std::make_shared<facebook::velox::connector::hive::HiveConnectorFactory>(
+          kDeltaConnectorName));
+#endif
+
+  // Register Iceberg connector factory (using Hive implementation)
   facebook::presto::registerConnectorFactory(
       std::make_shared<facebook::velox::connector::hive::iceberg::
                            IcebergConnectorFactory>());
+
+#ifdef PRESTO_ENABLE_CUDF
+  // Register the cuDF Iceberg connector factory under its own name
+  // ("cudf-iceberg") so it coexists with the CPU Iceberg connector. Catalogs
+  // opt into GPU-accelerated Iceberg reads via connector.name=cudf-iceberg.
+  // NOTE: CudfIcebergConnectorFactory's default constructor names itself
+  // "iceberg" (same as the CPU factory registered above), so it MUST be
+  // constructed with the explicit connector-name ctor or startup would fail
+  // with "ConnectorFactory with name 'iceberg' is already registered".
+  facebook::presto::registerConnectorFactory(
+      std::make_shared<facebook::velox::cudf_velox::connector::hive::iceberg::
+                           CudfIcebergConnectorFactory>(
+          kCudfIcebergConnectorName));
+#endif
 
 #ifdef PRESTO_ENABLE_ARROW_FLIGHT_CONNECTOR
   // Note: ArrowFlightConnectorFactory would need to be implemented in Presto

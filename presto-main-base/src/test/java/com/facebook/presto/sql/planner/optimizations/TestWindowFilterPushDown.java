@@ -139,6 +139,22 @@ public class TestWindowFilterPushDown
         testFilterSql(sql, false);
     }
 
+    @Test
+    public void testFilterWithoutWindowIsLeftAlone()
+    {
+        // The filter is not over a row number or a window: its predicate needs no translation and the plan keeps the
+        // filter over the scan. The same filter above a row number is still merged (testFilterAboveWindow).
+        @Language("SQL") String sql = "SELECT orderkey FROM lineitem WHERE shipmode IN ('AIR', 'RAIL', 'SHIP', 'TRUCK', 'MAIL') AND quantity < 10";
+
+        assertPlanWithSession(
+                sql,
+                optimizeTopNRowNumber(true),
+                true,
+                anyTree(
+                        node(FilterNode.class,
+                                tableScan("lineitem"))));
+    }
+
     private Session optimizeTopNRowNumber(boolean enabled)
     {
         return Session.builder(this.getQueryRunner().getDefaultSession())

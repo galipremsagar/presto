@@ -39,36 +39,51 @@ import static java.util.Objects.requireNonNull;
 public class JsonRenderer
         implements Renderer<String>
 {
-    private final JsonCodec<Map<PlanFragmentId, JsonPlanFragment>> planMapCodec;
-    private final JsonCodec<JsonRenderedNode> codec;
-    private final JsonCodec<Map<PlanFragmentId, JsonPlan>> deserializationCodec;
+    // The two codecs that write a plan are built once for the process. A JsonRenderer is created for every plan
+    // fragment of every statement (BasePlanFragmenter.buildFragment -> PlanPrinter.jsonFragmentPlan) and again for
+    // the plan of the completion event. Building the codecs there meant three new ObjectMappers per fragment, each
+    // with its modules registered again and with an empty serializer cache, so every fragment paid the bean
+    // introspection of JsonRenderedNode and of the statistics classes again. Writing needs the
+    // VariableReferenceExpression serializer only; it has no state, and a configured ObjectMapper is thread safe.
+    private static final JsonCodec<JsonRenderedNode> CODEC;
+    private static final JsonCodec<Map<PlanFragmentId, JsonPlanFragment>> PLAN_MAP_CODEC;
+
+    static {
+        JsonObjectMapperProvider provider = new JsonObjectMapperProvider();
+        provider.setJsonSerializers(ImmutableMap.of(VariableReferenceExpression.class, new Serialization.VariableReferenceExpressionSerializer()));
+        JsonCodecFactory codecFactory = new JsonCodecFactory(provider, true);
+        CODEC = codecFactory.jsonCodec(JsonRenderedNode.class);
+        PLAN_MAP_CODEC = codecFactory.mapJsonCodec(PlanFragmentId.class, JsonPlanFragment.class);
+    }
+
+    private final FunctionAndTypeManager functionAndTypeManager;
 
     public JsonRenderer(FunctionAndTypeManager functionAndTypeManager)
     {
-        JsonObjectMapperProvider provider = new JsonObjectMapperProvider();
-        provider.setJsonSerializers(ImmutableMap.of(VariableReferenceExpression.class, new Serialization.VariableReferenceExpressionSerializer()));
-        provider.setKeyDeserializers(ImmutableMap.of(VariableReferenceExpression.class, new Serialization.VariableReferenceExpressionDeserializer(functionAndTypeManager)));
-
-        JsonCodecFactory codecFactory = new JsonCodecFactory(provider, true);
-        this.codec = codecFactory.jsonCodec(JsonRenderedNode.class);
-        this.planMapCodec = codecFactory.mapJsonCodec(PlanFragmentId.class, JsonPlanFragment.class);
-        this.deserializationCodec = codecFactory.mapJsonCodec(PlanFragmentId.class, JsonPlan.class);
+        // not checked for null: the constructor accepted null before, and only deserialize uses the value
+        this.functionAndTypeManager = functionAndTypeManager;
     }
 
     public Map<PlanFragmentId, JsonPlan> deserialize(String serialized)
     {
+        // Reading needs the key deserializer, which depends on the FunctionAndTypeManager. Only tools and tests read
+        // a rendered plan back, so this codec is built on demand.
+        JsonObjectMapperProvider provider = new JsonObjectMapperProvider();
+        provider.setJsonSerializers(ImmutableMap.of(VariableReferenceExpression.class, new Serialization.VariableReferenceExpressionSerializer()));
+        provider.setKeyDeserializers(ImmutableMap.of(VariableReferenceExpression.class, new Serialization.VariableReferenceExpressionDeserializer(functionAndTypeManager)));
+        JsonCodec<Map<PlanFragmentId, JsonPlan>> deserializationCodec = new JsonCodecFactory(provider, true).mapJsonCodec(PlanFragmentId.class, JsonPlan.class);
         return deserializationCodec.fromJson(serialized);
     }
 
     @Override
     public String render(PlanRepresentation plan)
     {
-        return codec.toJson(renderJson(plan, plan.getRoot()));
+        return CODEC.toJson(renderJson(plan, plan.getRoot()));
     }
 
     public String render(Map<PlanFragmentId, JsonPlanFragment> fragmentJsonMap)
     {
-        return planMapCodec.toJson(fragmentJsonMap);
+        return PLAN_MAP_CODEC.toJson(fragmentJsonMap);
     }
 
     @VisibleForTesting

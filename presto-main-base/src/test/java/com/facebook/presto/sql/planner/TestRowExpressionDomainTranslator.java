@@ -23,6 +23,7 @@ import com.facebook.presto.common.type.Type;
 import com.facebook.presto.metadata.CastType;
 import com.facebook.presto.metadata.Metadata;
 import com.facebook.presto.spi.function.FunctionHandle;
+import com.facebook.presto.spi.relation.DomainTranslator.ColumnExtractor;
 import com.facebook.presto.spi.relation.DomainTranslator.ExtractionResult;
 import com.facebook.presto.spi.relation.RowExpression;
 import com.facebook.presto.spi.relation.SpecialFormExpression;
@@ -43,9 +44,11 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 import static com.facebook.presto.SessionTestUtils.TEST_SESSION;
@@ -817,6 +820,140 @@ public class TestRowExpressionDomainTranslator
         assertPredicateTranslates(
                 not(in(C_COLOR, ImmutableList.of(colorLiteral(COLOR_VALUE_1), colorLiteral(COLOR_VALUE_2)))),
                 withColumnDomains(ImmutableMap.of(C_COLOR, Domain.create(ValueSet.of(COLOR, COLOR_VALUE_1, COLOR_VALUE_2).complement(), false))));
+    }
+
+    @Test
+    public void testFromLongInPredicate()
+    {
+        // A long list of constants takes the one-pass path. Its result must equal what the same list gives as a tree
+        // of equality comparisons, which is the general path of the translator.
+        ImmutableList.Builder<RowExpression> literals = ImmutableList.builder();
+        ImmutableList.Builder<RowExpression> equalities = ImmutableList.builder();
+        ImmutableList.Builder<Range> ranges = ImmutableList.builder();
+        for (int i = 0; i < 150; i++) {
+            // 7919 is prime to 150: every value once, not in sorted order
+            String value = format("clip-%03d", (i * 7919) % 150);
+            literals.add(stringLiteral(value));
+            equalities.add(equal(C_VARCHAR, stringLiteral(value)));
+            ranges.add(Range.equal(VARCHAR, utf8Slice(value)));
+        }
+        // one value twice
+        literals.add(stringLiteral("clip-007"));
+        equalities.add(equal(C_VARCHAR, stringLiteral("clip-007")));
+        TupleDomain<VariableReferenceExpression> expected = withColumnDomains(ImmutableMap.of(
+                C_VARCHAR,
+                Domain.create(ValueSet.copyOfRanges(VARCHAR, ranges.build()), false)));
+
+        assertPredicateTranslates(in(C_VARCHAR, literals.build()), expected);
+        assertPredicateTranslates(or(equalities.build()), expected);
+
+        // same result for the two paths on a short list and on a list of one
+        assertPredicateTranslates(
+                in(C_VARCHAR, ImmutableList.of(stringLiteral("b"), stringLiteral("a"), stringLiteral("b"))),
+                withColumnDomains(ImmutableMap.of(C_VARCHAR, Domain.create(ValueSet.ofRanges(Range.equal(VARCHAR, utf8Slice("a")), Range.equal(VARCHAR, utf8Slice("b"))), false))));
+        assertPredicateTranslates(
+                in(C_VARCHAR, ImmutableList.of(stringLiteral("a"))),
+                withColumnDomains(ImmutableMap.of(C_VARCHAR, Domain.singleValue(VARCHAR, utf8Slice("a")))));
+
+        // boolean: both values together leave "not null"
+        assertPredicateTranslates(
+                in(C_BOOLEAN, ImmutableList.of(constant(true, BOOLEAN), constant(false, BOOLEAN))),
+                withColumnDomains(ImmutableMap.of(C_BOOLEAN, Domain.notNull(BOOLEAN))));
+    }
+
+    @Test
+    public void testFromInPredicateOutsideTheOnePassPath()
+    {
+        // A NULL in the list: the general path decides, and the list gives what its tree of equalities gives.
+        assertInListMatchesDisjunction(C_VARCHAR, ImmutableList.of(stringLiteral("a"), nullLiteral(VARCHAR), stringLiteral("b")));
+        assertInListMatchesDisjunction(C_VARCHAR, ImmutableList.of(nullLiteral(VARCHAR)));
+
+        // NOT IN keeps its meaning.
+        assertPredicateTranslates(
+                not(in(C_VARCHAR, ImmutableList.of(stringLiteral("a"), stringLiteral("b")))),
+                withColumnDomains(ImmutableMap.of(C_VARCHAR, Domain.create(
+                        ValueSet.ofRanges(Range.lessThan(VARCHAR, utf8Slice("a")), Range.range(VARCHAR, utf8Slice("a"), false, utf8Slice("b"), false), Range.greaterThan(VARCHAR, utf8Slice("b"))),
+                        false))));
+
+        // A value that is not a constant: nothing is extracted and the whole list stays to be checked, as before.
+        assertUnsupportedPredicate(in(C_BIGINT, ImmutableList.of(bigintLiteral(1L), C_BIGINT_1)));
+
+        // A type that is comparable but not orderable.
+        assertPredicateTranslates(
+                in(C_COLOR, ImmutableList.of(colorLiteral(COLOR_VALUE_1), colorLiteral(COLOR_VALUE_2))),
+                withColumnDomains(ImmutableMap.of(C_COLOR, Domain.create(ValueSet.of(COLOR, COLOR_VALUE_1, COLOR_VALUE_2), false))));
+    }
+
+    @Test
+    public void testInListMatchesDisjunctionOfEqualities()
+    {
+        // The one-pass path and the general path (the same values as a tree of equality comparisons) must agree for
+        // any order of the values, with and without repeats, for lists of every length.
+        Random random = new Random(20261211);
+        for (int size = 1; size <= 40; size++) {
+            ImmutableList.Builder<RowExpression> bigints = ImmutableList.builder();
+            ImmutableList.Builder<RowExpression> strings = ImmutableList.builder();
+            for (int i = 0; i < size; i++) {
+                // a small range of values gives repeats
+                long value = random.nextInt(2 * size) - size;
+                bigints.add(bigintLiteral(value));
+                strings.add(stringLiteral(format("v%04d", value + size)));
+            }
+            assertInListMatchesDisjunction(C_BIGINT, bigints.build());
+            assertInListMatchesDisjunction(C_VARCHAR, strings.build());
+        }
+        assertInListMatchesDisjunction(C_BOOLEAN, ImmutableList.of(constant(true, BOOLEAN), constant(false, BOOLEAN)));
+        assertInListMatchesDisjunction(C_BOOLEAN, ImmutableList.of(constant(false, BOOLEAN)));
+    }
+
+    private void assertInListMatchesDisjunction(VariableReferenceExpression column, List<RowExpression> values)
+    {
+        ImmutableList.Builder<RowExpression> equalities = ImmutableList.builder();
+        for (RowExpression value : values) {
+            equalities.add(equal(column, value));
+        }
+        ExtractionResult fromList = fromPredicate(in(column, values));
+        ExtractionResult fromEqualities = fromPredicate(or(equalities.build()));
+        assertEquals(fromList.getTupleDomain(), fromEqualities.getTupleDomain());
+        // both translate completely: nothing is left to check
+        assertEquals(fromEqualities.getRemainingExpression(), TRUE_CONSTANT);
+        assertEquals(fromList.getRemainingExpression(), TRUE_CONSTANT);
+    }
+
+    @Test
+    public void testConstantInListAsksTheColumnExtractorOnce()
+    {
+        // The general path visits one equality per value and asks the column extractor once per value, with a
+        // one-value domain. The one-pass path asks once, with the domain of the whole list. The results of the two
+        // paths are equal, so this is the test that fails when a list of constants is translated by the general path.
+        List<Domain> domains = new ArrayList<>();
+        ColumnExtractor<VariableReferenceExpression> recordingExtractor = (expression, domain) -> {
+            domains.add(domain);
+            return BASIC_COLUMN_EXTRACTOR.extract(expression, domain);
+        };
+
+        Domain varcharDomain = Domain.create(
+                ValueSet.ofRanges(Range.equal(VARCHAR, utf8Slice("a")), Range.equal(VARCHAR, utf8Slice("b")), Range.equal(VARCHAR, utf8Slice("c"))),
+                false);
+        ExtractionResult<VariableReferenceExpression> result = domainTranslator.fromPredicate(
+                TEST_SESSION.toConnectorSession(),
+                in(C_VARCHAR, ImmutableList.of(stringLiteral("b"), stringLiteral("a"), stringLiteral("c"), stringLiteral("a"))),
+                recordingExtractor);
+        assertEquals(result.getTupleDomain(), withColumnDomains(ImmutableMap.of(C_VARCHAR, varcharDomain)));
+        assertEquals(result.getRemainingExpression(), TRUE_CONSTANT);
+        assertEquals(domains, ImmutableList.of(varcharDomain));
+
+        domains.clear();
+        domainTranslator.fromPredicate(TEST_SESSION.toConnectorSession(), bigintIn(C_BIGINT, ImmutableList.of(3L, 1L, 2L)), recordingExtractor);
+        assertEquals(domains, ImmutableList.of(Domain.create(ValueSet.ofRanges(Range.equal(BIGINT, 1L), Range.equal(BIGINT, 2L), Range.equal(BIGINT, 3L)), false)));
+
+        // A NULL in the list is outside the one-pass path: the extractor is asked once per value.
+        domains.clear();
+        domainTranslator.fromPredicate(
+                TEST_SESSION.toConnectorSession(),
+                in(C_VARCHAR, ImmutableList.of(stringLiteral("a"), nullLiteral(VARCHAR), stringLiteral("b"))),
+                recordingExtractor);
+        assertEquals(domains.size(), 3);
     }
 
     @Test
